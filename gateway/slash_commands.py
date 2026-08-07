@@ -537,6 +537,149 @@ class GatewaySlashCommandsMixin:
             output = output[:3800] + "\n" + t("gateway.kanban.truncated_suffix")
         return output or t("gateway.kanban.no_output")
 
+    async def _kanban_tasks_for_source(
+        self,
+        source: SessionSource,
+        *,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return tasks subscribed to the caller's exact chat/thread scope.
+
+        Kanban boards are profile-agnostic and the notifier scans all of them,
+        so thread controls must do the same. The query is read-only and runs in
+        a worker thread to avoid blocking the gateway event loop on SQLite.
+        """
+        platform = getattr(source.platform, "value", str(source.platform)).lower()
+        chat_id = str(source.chat_id or "")
+        thread_id = str(source.thread_id or "")
+        if not platform or not chat_id:
+            return []
+
+        def _query() -> list[dict[str, Any]]:
+            from hermes_cli import kanban_db as _kb
+
+            try:
+                boards = list(_kb.list_boards())
+            except Exception:
+                boards = []
+            if not boards:
+                boards = [{"slug": _kb.DEFAULT_BOARD}]
+
+            rows: list[dict[str, Any]] = []
+            seen_paths: set[str] = set()
+            for board_meta in boards:
+                slug = (
+                    board_meta.get("slug")
+                    if isinstance(board_meta, dict)
+                    else getattr(board_meta, "slug", None)
+                ) or _kb.DEFAULT_BOARD
+                try:
+                    db_path = str(_kb.kanban_db_path(slug).expanduser().resolve())
+                except Exception:
+                    db_path = f"slug:{slug}"
+                if db_path in seen_paths:
+                    continue
+                seen_paths.add(db_path)
+                try:
+                    conn = _kb.connect(board=slug)
+                    try:
+                        where = (
+                            "WHERE lower(s.platform) = ? AND s.chat_id = ? "
+                            "AND s.thread_id = ?"
+                        )
+                        params: list[Any] = [platform, chat_id, thread_id]
+                        if active_only:
+                            where += " AND t.status NOT IN ('done', 'archived')"
+                        found = conn.execute(
+                            "SELECT t.id, t.title, t.status, t.assignee, "
+                            "t.created_at, s.created_at AS subscription_created_at "
+                            "FROM kanban_notify_subs s "
+                            "JOIN tasks t ON t.id = s.task_id "
+                            f"{where} ORDER BY s.created_at DESC, t.created_at DESC",
+                            params,
+                        ).fetchall()
+                        for row in found:
+                            item = dict(row)
+                            item["board"] = slug
+                            rows.append(item)
+                    finally:
+                        conn.close()
+                except Exception:
+                    logger.debug(
+                        "Unable to inspect Kanban subscriptions on board %s",
+                        slug,
+                        exc_info=True,
+                    )
+            rows.sort(
+                key=lambda row: (
+                    int(row.get("subscription_created_at") or 0),
+                    int(row.get("created_at") or 0),
+                ),
+                reverse=True,
+            )
+            return rows
+
+        return await asyncio.to_thread(_query)
+
+    async def _cancel_current_thread_kanban_job(
+        self,
+        source: SessionSource,
+    ) -> Optional[dict[str, Any]]:
+        """Cancel the newest active synthesis job bound to this exact thread.
+
+        The subscribed task is the public lead synthesis. Its private specialist
+        parents are cancelled too, child-first, so `/stop` cannot leave hidden
+        workers running or allow a waiting synthesis to dispatch during cleanup.
+        """
+        tasks = await self._kanban_tasks_for_source(source, active_only=True)
+        if not tasks:
+            return None
+        target = tasks[0]
+
+        def _cancel() -> dict[str, Any]:
+            from hermes_cli import kanban_db as _kb
+
+            conn = _kb.connect(board=target["board"])
+            try:
+                ordered_ids: list[str] = []
+                pending = [str(target["id"])]
+                seen: set[str] = set()
+                while pending:
+                    task_id = pending.pop(0)
+                    if task_id in seen:
+                        continue
+                    seen.add(task_id)
+                    ordered_ids.append(task_id)
+                    parent_rows = conn.execute(
+                        "SELECT parent_id FROM task_links WHERE child_id = ? "
+                        "ORDER BY parent_id",
+                        (task_id,),
+                    ).fetchall()
+                    pending.extend(str(row["parent_id"]) for row in parent_rows)
+
+                cancelled: list[str] = []
+                for task_id in ordered_ids:
+                    task = _kb.get_task(conn, task_id)
+                    if task is None or task.status in {"done", "archived"}:
+                        continue
+                    _kb.reclaim_task(
+                        conn,
+                        task_id,
+                        reason="cancelled by /stop from subscribed gateway thread",
+                    )
+                    if _kb.archive_task(conn, task_id):
+                        cancelled.append(task_id)
+                return {
+                    "task_id": target["id"],
+                    "board": target["board"],
+                    "title": target.get("title") or "",
+                    "cancelled_task_ids": cancelled,
+                }
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(_cancel)
+
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
         from gateway.run import _AGENT_PENDING_SENTINEL, _load_gateway_config, _resolve_gateway_model
@@ -709,6 +852,21 @@ class GatewaySlashCommandsMixin:
             "",
             t("gateway.status.platforms", platforms=', '.join(connected_platforms)),
         ])
+
+        thread_jobs = await self._kanban_tasks_for_source(source, active_only=True)
+        if thread_jobs:
+            job = thread_jobs[0]
+            lines.extend(
+                [
+                    "",
+                    "**Current thread job**",
+                    (
+                        f"`{job['id']}` · {job['status']} · "
+                        f"{job.get('assignee') or 'unassigned'} · {job.get('title') or ''}"
+                    ),
+                    "Use `/stop` in this thread to cancel it and its active specialist work.",
+                ]
+            )
 
         return "\n".join(lines)
 
@@ -1360,6 +1518,17 @@ class GatewaySlashCommandsMixin:
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
         session_key = session_entry.session_key
+        cancelled_job = await self._cancel_current_thread_kanban_job(source)
+
+        def _with_cancelled_job(message: str) -> str:
+            if not cancelled_job:
+                return message
+            cancelled_count = len(cancelled_job.get("cancelled_task_ids") or [])
+            return (
+                f"{message}\n"
+                f"Cancelled thread job `{cancelled_job['task_id']}` "
+                f"and {max(0, cancelled_count - 1)} active specialist task(s)."
+            )
 
         agent = self._running_agents.get(session_key)
         if agent is _AGENT_PENDING_SENTINEL:
@@ -1371,7 +1540,7 @@ class GatewaySlashCommandsMixin:
                 invalidation_reason="stop_command_pending",
             )
             logger.info("STOP (pending) for session %s — sentinel cleared", session_key)
-            return EphemeralReply(t("gateway.stop.stopped_pending"))
+            return EphemeralReply(_with_cancelled_job(t("gateway.stop.stopped_pending")))
         if agent:
             # Force-clean the session lock so a truly hung agent doesn't
             # keep it locked forever.
@@ -1381,7 +1550,7 @@ class GatewaySlashCommandsMixin:
                 interrupt_reason=_INTERRUPT_REASON_STOP,
                 invalidation_reason="stop_command_handler",
             )
-            return EphemeralReply(t("gateway.stop.stopped"))
+            return EphemeralReply(_with_cancelled_job(t("gateway.stop.stopped")))
 
         # No run under the caller's own session key.  In a per-user thread
         # (thread_sessions_per_user=True) each participant is isolated even
@@ -1404,7 +1573,7 @@ class GatewaySlashCommandsMixin:
                 len(sibling_keys),
                 ", ".join(sibling_keys),
             )
-            return EphemeralReply(t("gateway.stop.stopped"))
+            return EphemeralReply(_with_cancelled_job(t("gateway.stop.stopped")))
 
         # No running agent anywhere for this scope. A platform status
         # indicator can still be stuck — e.g. Slack's persistent
@@ -1426,7 +1595,8 @@ class GatewaySlashCommandsMixin:
                     exc_info=True,
                 )
 
-        return t("gateway.stop.no_active")
+        stop_message = _with_cancelled_job(t("gateway.stop.no_active"))
+        return EphemeralReply(stop_message) if cancelled_job else stop_message
 
     async def _handle_platform_command(self, event: MessageEvent) -> str:
         """Handle ``/platform list|pause|resume [name]`` — surface and

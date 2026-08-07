@@ -839,6 +839,59 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     assert _list_subs_for_task(d["task_id"]) == []
 
 
+def test_create_notify_false_suppresses_only_that_task(monkeypatch, worker_env):
+    """Private specialist children must not emit completion messages."""
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "buzz")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "council-room")
+
+    from tools import kanban_tools as kt
+
+    private_out = kt._handle_create(
+        {
+            "title": "private specialist child",
+            "assignee": "sherlock",
+            "notify": False,
+        }
+    )
+    private_data = json.loads(private_out)
+    assert private_data["ok"] is True, private_data
+    assert private_data["notify"] is False
+    assert private_data["subscribed"] is False
+    assert _list_subs_for_task(private_data["task_id"]) == []
+
+    synthesis_out = kt._handle_create(
+        {
+            "title": "public lead synthesis",
+            "assignee": "rivet-lean",
+            "parents": [private_data["task_id"]],
+            "notify": True,
+        }
+    )
+    synthesis_data = json.loads(synthesis_out)
+    assert synthesis_data["ok"] is True, synthesis_data
+    assert synthesis_data["notify"] is True
+    assert synthesis_data["subscribed"] is True
+    synthesis_subs = _sub_index(_list_subs_for_task(synthesis_data["task_id"]))
+    assert [(sub["platform"], sub["chat_id"]) for sub in synthesis_subs] == [
+        ("buzz", "council-room")
+    ]
+
+
+def test_create_rejects_invalid_notify_value(worker_env):
+    from tools import kanban_tools as kt
+
+    out = kt._handle_create(
+        {
+            "title": "bad notification policy",
+            "assignee": "sherlock",
+            "notify": "sometimes",
+        }
+    )
+    data = json.loads(out)
+    assert "error" in data
+    assert "notify must be a boolean" in data["error"]
+
+
 def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worker_env):
     """If add_notify_sub itself raises (e.g. DB locked, schema drift),
     _maybe_auto_subscribe must NOT bubble that up and fail the parent

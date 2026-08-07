@@ -1263,6 +1263,9 @@ def _handle_create(args: dict, **kw) -> str:
     triage, bool_error = _parse_bool_arg(args, "triage")
     if bool_error:
         return tool_error(bool_error)
+    notify, notify_error = _parse_bool_arg(args, "notify", default=True)
+    if notify_error:
+        return tool_error(notify_error)
     idempotency_key = args.get("idempotency_key")
     max_runtime_seconds = args.get("max_runtime_seconds")
     initial_status = args.get("initial_status") or "running"
@@ -1332,13 +1335,14 @@ def _handle_create(args: dict, **kw) -> str:
                 session_id=session_id,
             )
             new_task = kb.get_task(conn, new_tid)
-            subscribed = _maybe_auto_subscribe(conn, new_tid)
+            subscribed = _maybe_auto_subscribe(conn, new_tid) if notify else False
             return _ok(
                 task_id=new_tid,
                 status=new_task.status if new_task else None,
                 workspace_kind=new_task.workspace_kind if new_task else None,
                 workspace_path=new_task.workspace_path if new_task else None,
                 project_id=new_task.project_id if new_task else None,
+                notify=notify,
                 subscribed=subscribed,
             )
         finally:
@@ -2023,6 +2027,16 @@ KANBAN_CREATE_SCHEMA = {
                     "Per-task runtime cap. When exceeded, the "
                     "dispatcher SIGTERMs the worker and re-queues the "
                     "task with outcome='timed_out'."
+                ),
+            },
+            "notify": {
+                "type": "boolean",
+                "description": (
+                    "Subscribe the originating chat/session to this task's "
+                    "completion or block event. Defaults to true. Set false "
+                    "for private specialist child tasks, and create a final "
+                    "lead synthesis task with notify=true so the room receives "
+                    "one cohesive result instead of one message per worker."
                 ),
             },
             "initial_status": {
