@@ -19,9 +19,40 @@ selected via the `cron.provider` config key (empty = built-in).
 """
 from __future__ import annotations
 
+import logging
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
+
+
+logger = logging.getLogger(__name__)
+
+
+def _network_decision():
+    """Return the process-wide route/DNS/HTTPS recovery decision."""
+
+    from gateway.network_recovery import get_default_network_gate
+
+    decision = get_default_network_gate().check()
+    if decision.outage_notice:
+        logger.warning(
+            "Network outage incident %d detected (%s); cron fires will be "
+            "deferred without execution",
+            decision.incident,
+            decision.reason,
+        )
+    elif decision.recovery_notice:
+        logger.info(
+            "Network outage incident %d recovered; normal cron dispatch resumed",
+            decision.incident,
+        )
+    return decision
+
+
+def _defer_current_store_for_network(reason: str):
+    from cron.scheduler import defer_network_outage_due_jobs
+
+    return defer_network_outage_due_jobs(reason)
 
 
 class CronScheduler(ABC):
@@ -225,7 +256,12 @@ class InProcessCronScheduler(CronScheduler):
         while not stop_event.is_set():
             ok = False
             try:
-                if can_dispatch is not None and not can_dispatch():
+                network = _network_decision()
+                if not network.available:
+                    _defer_current_store_for_network(
+                        f"network outage incident {network.incident}: {network.reason}"
+                    )
+                elif can_dispatch is not None and not can_dispatch():
                     logger.debug("Cron dispatch paused while gateway drains existing work")
                 else:
                     cron_tick(
@@ -315,7 +351,20 @@ class InProcessCronScheduler(CronScheduler):
         while not stop_event.is_set():
             ok = False
             try:
-                if can_dispatch is not None and not can_dispatch():
+                network = _network_decision()
+                if not network.available:
+                    for entry in profile_homes:
+                        home = entry[1] if isinstance(entry, tuple) else entry
+                        home_token = set_hermes_home_override(str(home))
+                        try:
+                            with use_cron_store(home):
+                                _defer_current_store_for_network(
+                                    f"network outage incident {network.incident}: "
+                                    f"{network.reason}"
+                                )
+                        finally:
+                            reset_hermes_home_override(home_token)
+                elif can_dispatch is not None and not can_dispatch():
                     logger.debug("Cron dispatch paused while gateway drains existing work")
                 else:
                     for entry in profile_homes:

@@ -65,6 +65,10 @@ from agent.turn_context import (
 )
 from hermes_cli.config import cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
+from gateway.network_recovery import (
+    bounded_exponential_backoff as _bounded_exponential_backoff,
+    is_transient_network_error as _shared_is_transient_network_error,
+)
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -499,35 +503,7 @@ def _is_transient_network_error(exc: BaseException) -> bool:
     ``NetworkError`` wrapping ``httpx.ConnectError``) are still
     classified. The chain is bounded to avoid pathological cycles.
     """
-    seen: set[int] = set()
-    cur: Optional[BaseException] = exc
-    depth = 0
-    transient_class_names = {
-        "TimedOut",
-        "NetworkError",
-        "ReadError",
-        "WriteError",
-        "ConnectError",
-        "ConnectTimeout",
-        "ReadTimeout",
-        "WriteTimeout",
-        "PoolTimeout",
-        "RemoteProtocolError",
-        "ServerDisconnectedError",
-        "ClientConnectorError",
-        "ClientOSError",
-    }
-    while cur is not None and depth < 12:
-        ident = id(cur)
-        if ident in seen:
-            break
-        seen.add(ident)
-        depth += 1
-        name = type(cur).__name__
-        if name in transient_class_names:
-            return True
-        cur = cur.__cause__ or cur.__context__
-    return False
+    return _shared_is_transient_network_error(exc)
 
 
 def _gateway_loop_exception_handler(
@@ -3669,9 +3645,14 @@ async def _dispose_unused_adapter(adapter: "BasePlatformAdapter | None") -> None
 _RECONNECT_BACKOFF_CAP = 300
 
 
-def _reconnect_backoff(attempt: int) -> int:
-    """Exponential reconnect backoff: 30s, 60s, 120s, ... capped at 5 min."""
-    return min(30 * (2 ** (attempt - 1)), _RECONNECT_BACKOFF_CAP)
+def _reconnect_backoff(attempt: int) -> float:
+    """Bounded exponential reconnect delay with 20% anti-herd jitter."""
+    return _bounded_exponential_backoff(
+        attempt,
+        base_seconds=30.0,
+        cap_seconds=float(_RECONNECT_BACKOFF_CAP),
+        jitter_ratio=0.20,
+    )
 
 
 class TurnRunner:

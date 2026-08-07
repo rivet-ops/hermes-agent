@@ -1987,6 +1987,50 @@ def advance_next_runs(job_ids) -> int:
         return advanced
 
 
+def defer_due_jobs_for_network_outage(job_ids, reason: str) -> Dict[str, int]:
+    """Skip unsafe missed fires while the host network is unavailable.
+
+    Recurring jobs advance to their next normal schedule without incrementing
+    completion counters. One-shot jobs are paused for explicit operator review
+    because they have no later schedule and may carry side effects. Jobs marked
+    ``idempotent: true`` stay due and may catch up once connectivity recovers.
+    """
+
+    ids = set(job_ids)
+    result = {"advanced": 0, "paused": 0, "retained_idempotent": 0}
+    if not ids:
+        return result
+    with _jobs_lock():
+        jobs = load_jobs()
+        now = _hermes_now()
+        changed = False
+        for job in jobs:
+            if job.get("id") not in ids:
+                continue
+            if job.get("idempotent") is True:
+                result["retained_idempotent"] += 1
+                continue
+            kind = job.get("schedule", {}).get("kind")
+            if kind in {"cron", "interval"}:
+                new_next = compute_next_run(job["schedule"], now.isoformat())
+                if new_next and new_next != job.get("next_run_at"):
+                    job["next_run_at"] = new_next
+                    job["last_skipped_at"] = now.isoformat()
+                    job["last_skip_reason"] = reason
+                    result["advanced"] += 1
+                    changed = True
+                continue
+            job["state"] = "paused"
+            job["paused_reason"] = reason
+            job["last_skipped_at"] = now.isoformat()
+            job["last_skip_reason"] = reason
+            result["paused"] += 1
+            changed = True
+        if changed:
+            save_jobs(jobs)
+    return result
+
+
 def advance_next_run(job_id: str) -> bool:
     """Preemptively advance next_run_at for a recurring job before execution.
 

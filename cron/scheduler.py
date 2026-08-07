@@ -288,7 +288,15 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_runs, claim_dispatch, heartbeat_run_claim
+from cron.jobs import (
+    advance_next_runs,
+    claim_dispatch,
+    defer_due_jobs_for_network_outage as _defer_due_jobs_for_network_outage,
+    get_due_jobs,
+    heartbeat_run_claim,
+    mark_job_run,
+    save_job_output,
+)
 from cron.executions import create_execution, finish_execution, mark_execution_running
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
@@ -4196,6 +4204,16 @@ def _notify_provider_jobs_changed() -> None:
         resolve_cron_scheduler().on_jobs_changed()
     except Exception as e:
         logger.debug("on_jobs_changed notify failed: %s", e)
+
+
+def defer_network_outage_due_jobs(reason: str) -> dict[str, int]:
+    """Apply the outage no-replay policy to the current due-job set."""
+
+    due = get_due_jobs()
+    return _defer_due_jobs_for_network_outage(
+        [job.get("id") for job in due if job.get("id")],
+        reason,
+    )
 
 
 def tick(

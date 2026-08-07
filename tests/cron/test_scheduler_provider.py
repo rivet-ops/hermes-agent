@@ -18,6 +18,7 @@ drives it and stops promptly.
 """
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -140,7 +141,17 @@ def test_inprocess_provider_ticks_and_stops():
     prov = InProcessCronScheduler()
     assert prov.name == "builtin"
 
-    with patch("cron.scheduler.tick", side_effect=lambda *a, **k: calls.append(k) or 0):
+    healthy = SimpleNamespace(
+        available=True,
+        reason=None,
+        incident=0,
+        outage_notice=False,
+        recovery_notice=False,
+    )
+    with (
+        patch("cron.scheduler_provider._network_decision", return_value=healthy),
+        patch("cron.scheduler.tick", side_effect=lambda *a, **k: calls.append(k) or 0),
+    ):
         t = threading.Thread(
             target=prov.start, args=(stop,), kwargs={"interval": 0}, daemon=True
         )
