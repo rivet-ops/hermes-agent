@@ -180,6 +180,41 @@ def schnorr_sign(
     return nonce_x + signature_scalar.to_bytes(32, "big")
 
 
+def build_presence_event(
+    *,
+    private_key: str,
+    status: str,
+    created_at: Optional[int] = None,
+    auxiliary_randomness: Optional[bytes] = None,
+) -> dict[str, Any]:
+    """Build a signed Buzz presence update (Nostr kind 20001)."""
+    normalized = status.strip().lower()
+    if normalized not in {"online", "away", "offline"}:
+        raise ValueError("presence status must be online, away, or offline")
+
+    pubkey = public_key_hex(private_key)
+    timestamp = int(time.time()) if created_at is None else int(created_at)
+    serialized = json.dumps(
+        [0, pubkey, timestamp, 20001, [], normalized],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    event_id = hashlib.sha256(serialized).digest()
+    return {
+        "id": event_id.hex(),
+        "pubkey": pubkey,
+        "created_at": timestamp,
+        "kind": 20001,
+        "tags": [],
+        "content": normalized,
+        "sig": schnorr_sign(
+            event_id,
+            private_key,
+            auxiliary_randomness=auxiliary_randomness,
+        ).hex(),
+    }
+
+
 def build_auth_event(
     *,
     private_key: str,

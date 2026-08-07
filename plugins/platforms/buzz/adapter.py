@@ -106,6 +106,9 @@ _WS_AUTH_TIMEOUT = 20.0
 _WS_MAX_MESSAGE_BYTES = 2_000_000
 _WS_MEMBERSHIP_KIND = 44100
 _WS_MEMBERSHIP_SUB_ID = "hermes-buzz-membership"
+# Buzz presence expires after 90 seconds. Refresh every 30 seconds so one
+# missed heartbeat does not make a live native Hermes gateway appear offline.
+_PRESENCE_HEARTBEAT_SECONDS = 30.0
 
 # Where to look for a credentials JSON (keys: nsec / private_key_hex) when
 # BUZZ_PRIVATE_KEY is not set.  Module-level so tests can point it at a tmpdir.
@@ -130,6 +133,26 @@ def _load_nostr_auth():
         spec = importlib.util.spec_from_file_location("plugin_adapter_buzz_nostr_auth", path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+def _load_routing():
+    """Import the sibling routing module in package and bare-loader modes."""
+    try:
+        from . import routing  # type: ignore[no-redef]
+
+        return routing
+    except ImportError:
+        import importlib.util
+        import sys
+
+        path = Path(__file__).with_name("routing.py")
+        spec = importlib.util.spec_from_file_location("plugin_adapter_buzz_routing", path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        # dataclasses resolves annotation ownership through sys.modules.
+        sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         return module
 
@@ -275,12 +298,42 @@ def _resolve_private_key(extra: Optional[dict] = None) -> str:
     return ""
 
 
+def _resolve_auth_tag(extra: Optional[dict] = None) -> str:
+    """Resolve the NIP-OA owner attestation: env first, then credentials JSON.
+
+    Treat the returned owner-signed attestation as sensitive and never log it.
+    """
+    tag = os.getenv("BUZZ_AUTH_TAG", "").strip()
+    if tag:
+        return tag
+    configured = os.getenv("BUZZ_CREDENTIALS_FILE", "").strip() or (extra or {}).get("credentials_file", "")
+    if configured:
+        candidates = [Path(configured).expanduser()]
+    else:
+        try:
+            candidates = sorted(_DEFAULT_CREDENTIALS_DIR.glob("*credentials*.json"))
+        except OSError:
+            candidates = []
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        value = data.get("auth_tag")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 async def _exec_buzz(
     cli_path: str,
     args: List[str],
     *,
     relay_url: str,
     private_key: str,
+    auth_tag: str = "",
     input_text: Optional[str] = None,
     timeout: float = _CLI_TIMEOUT,
 ) -> Tuple[int, str, str]:
@@ -293,6 +346,8 @@ async def _exec_buzz(
     env = os.environ.copy()
     env["BUZZ_RELAY_URL"] = relay_url
     env["BUZZ_PRIVATE_KEY"] = private_key
+    if auth_tag:
+        env["BUZZ_AUTH_TAG"] = auth_tag
     proc = await asyncio.create_subprocess_exec(
         cli_path,
         *args,
@@ -344,6 +399,37 @@ def _parse_json_list(stdout: str) -> List[dict]:
     return [item for item in data if isinstance(item, dict)]
 
 
+def _event_thread_refs(event: dict) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(parent_id, tagged_root_id)`` from NIP-10 ``e`` tags.
+
+    Buzz emits marked ``root``/``reply`` tags when available. Older/mobile
+    events may provide only one unmarked event tag; in that case it is both
+    the reply parent and the best root candidate.
+    """
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return None, None
+    root_id: Optional[str] = None
+    reply_id: Optional[str] = None
+    unmarked: List[str] = []
+    for tag in tags:
+        if not isinstance(tag, (list, tuple)) or len(tag) < 2 or tag[0] != "e":
+            continue
+        event_id = str(tag[1] or "").strip()
+        if not event_id:
+            continue
+        marker = str(tag[3] or "").lower() if len(tag) > 3 else ""
+        if marker == "root":
+            root_id = event_id
+        elif marker == "reply":
+            reply_id = event_id
+        else:
+            unmarked.append(event_id)
+    parent_id = reply_id or (unmarked[-1] if unmarked else root_id)
+    tagged_root = root_id or (unmarked[0] if unmarked else None)
+    return parent_id, tagged_root
+
+
 # ---------------------------------------------------------------------------
 # Buzz Adapter
 # ---------------------------------------------------------------------------
@@ -392,6 +478,49 @@ class BuzzAdapter(BasePlatformAdapter):
             _rm_cfg = _rm_raw
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
 
+        # Per-channel exception to the shared-channel mention gate. This keeps
+        # broad channels such as #general mention-gated while allowing one
+        # designated room lead to accept ordinary room messages. Deterministic
+        # room policies below suppress that lead when another member is
+        # explicitly addressed. Config only: behavioral settings do not belong
+        # in .env.
+        raw_free_response_channels = extra.get("free_response_channels", [])
+        if isinstance(raw_free_response_channels, str):
+            raw_free_response_channels = raw_free_response_channels.split(",")
+        self.free_response_channels = {
+            channel.strip()
+            for channel in raw_free_response_channels
+            if isinstance(channel, str) and channel.strip()
+        }
+
+        # Optional deterministic multi-profile room routing. All subscribed
+        # profiles receive the same relay events, independently compute the
+        # same owner set, and share durable thread ownership through SQLite.
+        # No model call is involved in this decision.
+        self.routing_identity = str(extra.get("routing_identity") or "").strip().lower()
+        raw_room_policies = extra.get("room_policies") or {}
+        if isinstance(raw_room_policies, str):
+            try:
+                raw_room_policies = json.loads(raw_room_policies)
+            except ValueError:
+                raw_room_policies = {}
+        self._room_router = None
+        if self.routing_identity and isinstance(raw_room_policies, dict) and raw_room_policies:
+            routing = _load_routing()
+            state_file = (
+                os.getenv("BUZZ_ROUTING_STATE_FILE")
+                or str(extra.get("routing_state_file") or "~/.hermes/state/buzz-room-routing.sqlite3")
+            )
+            try:
+                ttl_seconds = int(extra.get("thread_owner_ttl_seconds") or 7 * 24 * 60 * 60)
+            except (TypeError, ValueError):
+                ttl_seconds = 7 * 24 * 60 * 60
+            self._room_router = routing.RoomRouter(
+                identity=self.routing_identity,
+                room_policies=raw_room_policies,
+                store=routing.ThreadOwnerStore(state_file, ttl_seconds=ttl_seconds),
+            )
+
         # Inbound transport: "auto" (WebSocket with poll fallback, default),
         # "websocket" (require WS; fail connect when it can't authenticate),
         # or "poll" (CLI polling only). Env (BUZZ_TRANSPORT) overrides
@@ -415,6 +544,7 @@ class BuzzAdapter(BasePlatformAdapter):
         # never logged).  connect() re-resolves it to fail fast with a clear
         # error when it is missing.
         self._private_key: str = ""
+        self._auth_tag: str = ""
 
         # Identity — filled in by connect() from ``buzz users get``
         self._self_pubkey: str = ""
@@ -446,11 +576,14 @@ class BuzzAdapter(BasePlatformAdapter):
     async def _run_cli(self, args: List[str], *, input_text: Optional[str] = None) -> Tuple[int, str, str]:
         if not self._private_key:
             self._private_key = _resolve_private_key(self._extra)
+        if not self._auth_tag:
+            self._auth_tag = _resolve_auth_tag(self._extra)
         return await _exec_buzz(
             self.cli_path,
             args,
             relay_url=self.relay_url,
             private_key=self._private_key,
+            auth_tag=self._auth_tag,
             input_text=input_text,
         )
 
@@ -770,11 +903,13 @@ class BuzzAdapter(BasePlatformAdapter):
         message = json.loads(raw)
         if not isinstance(message, list) or len(message) < 2 or message[0] != "AUTH":
             raise ConnectionError("Buzz relay did not send a NIP-42 AUTH challenge")
+        if not self._auth_tag:
+            self._auth_tag = _resolve_auth_tag(self._extra)
         event = build_auth_event(
             private_key=self._private_key,
             challenge=str(message[1]),
             relay_url=self._websocket_url(),
-            auth_tag_json=os.getenv("BUZZ_AUTH_TAG", ""),
+            auth_tag_json=self._auth_tag,
         )
         await websocket.send(json.dumps(["AUTH", event], separators=(",", ":")))
         while True:
@@ -789,6 +924,20 @@ class BuzzAdapter(BasePlatformAdapter):
             if response[0] in ("NOTICE", "CLOSED"):
                 detail = response[-1] if len(response) > 1 else "authentication failed"
                 raise ConnectionError(f"Buzz WebSocket AUTH failed: {detail}")
+
+    async def _publish_presence(self, websocket, status: str) -> None:
+        """Publish a signed ephemeral Buzz presence event on an authenticated WS."""
+        event = _load_nostr_auth().build_presence_event(
+            private_key=self._private_key,
+            status=status,
+        )
+        await websocket.send(json.dumps(["EVENT", event], separators=(",", ":")))
+
+    async def _presence_heartbeat(self, websocket) -> None:
+        """Keep relay presence alive while this WebSocket can receive work."""
+        while True:
+            await self._publish_presence(websocket, "online")
+            await asyncio.sleep(_PRESENCE_HEARTBEAT_SECONDS)
 
     async def _send_channel_subscription(self, websocket, subscription_id: str, channel_id: str) -> None:
         state = self._channel_state.get(channel_id) or {}
@@ -862,32 +1011,46 @@ class BuzzAdapter(BasePlatformAdapter):
                         if self._ws_ready is not None:
                             self._ws_ready.set()
                         backoff = 1.0
-                        async for raw in websocket:
+                        presence_task = asyncio.create_task(self._presence_heartbeat(websocket))
+                        try:
+                            async for raw in websocket:
+                                try:
+                                    message = json.loads(raw)
+                                except (ValueError, TypeError):
+                                    logger.warning("Buzz: ignoring malformed WebSocket frame")
+                                    continue
+                                if not isinstance(message, list) or not message:
+                                    continue
+                                if message[0] == "EVENT" and len(message) >= 3:
+                                    subscription_id = str(message[1])
+                                    event = message[2]
+                                    if not isinstance(event, dict):
+                                        continue
+                                    if subscription_id == _WS_MEMBERSHIP_SUB_ID:
+                                        await self._handle_membership_event(websocket, subscriptions, event)
+                                        continue
+                                    channel_id = subscriptions.get(subscription_id)
+                                    state = self._channel_state.get(channel_id or "")
+                                    if channel_id and state is not None:
+                                        await self._handle_event(channel_id, state, event)
+                                        self._trim_seen(state)
+                                elif message[0] == "CLOSED":
+                                    detail = message[-1] if len(message) > 2 else "subscription closed"
+                                    raise ConnectionError(str(detail))
+                                elif message[0] == "NOTICE":
+                                    logger.warning("Buzz: relay notice: %s", message[-1])
+                        finally:
+                            presence_task.cancel()
                             try:
-                                message = json.loads(raw)
-                            except (ValueError, TypeError):
-                                logger.warning("Buzz: ignoring malformed WebSocket frame")
-                                continue
-                            if not isinstance(message, list) or not message:
-                                continue
-                            if message[0] == "EVENT" and len(message) >= 3:
-                                subscription_id = str(message[1])
-                                event = message[2]
-                                if not isinstance(event, dict):
-                                    continue
-                                if subscription_id == _WS_MEMBERSHIP_SUB_ID:
-                                    await self._handle_membership_event(websocket, subscriptions, event)
-                                    continue
-                                channel_id = subscriptions.get(subscription_id)
-                                state = self._channel_state.get(channel_id or "")
-                                if channel_id and state is not None:
-                                    await self._handle_event(channel_id, state, event)
-                                    self._trim_seen(state)
-                            elif message[0] == "CLOSED":
-                                detail = message[-1] if len(message) > 2 else "subscription closed"
-                                raise ConnectionError(str(detail))
-                            elif message[0] == "NOTICE":
-                                logger.warning("Buzz: relay notice: %s", message[-1])
+                                await presence_task
+                            except asyncio.CancelledError:
+                                pass
+                            try:
+                                await self._publish_presence(websocket, "offline")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.debug("Buzz: could not publish offline presence", exc_info=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -945,6 +1108,29 @@ class BuzzAdapter(BasePlatformAdapter):
             self._maybe_latch_dm(channel_id, state, event)
         self._trim_seen(state)
 
+    async def _is_two_party_dm(self, channel_id: str) -> bool:
+        """Confirm a DM-shaped channel has exactly this identity and one peer.
+
+        Current Buzz mobile kind-9 DM events carry only the conversation's
+        ``h`` tag, not a structural ``p`` tag.  The member roster is therefore
+        the authoritative discriminator for relay-materialized channels named
+        ``DM``; a same-named community channel with a larger roster stays
+        mention-gated.
+        """
+        if not self._self_pubkey or not self._may_reclassify_as_dm(channel_id):
+            return False
+        code, out, _err = await self._run_cli(
+            ["channels", "members", "--channel", channel_id]
+        )
+        if code != 0:
+            return False
+        pubkeys = {
+            str(member.get("pubkey") or "").lower()
+            for member in _parse_json_list(out)
+            if isinstance(member, dict) and member.get("pubkey")
+        }
+        return len(pubkeys) == 2 and self._self_pubkey in pubkeys
+
     async def _discover_dms(self, *, seed: bool) -> None:
         """Watch DM conversations.  New ones found mid-run dispatch from their
         beginning (a fresh conversation has no history worth suppressing);
@@ -953,10 +1139,10 @@ class BuzzAdapter(BasePlatformAdapter):
         ``dms list`` is only a best-effort source: on some hosted relays it
         returns ``[]`` even when DM conversations exist (#68871).  Those DMs
         DO surface in ``channels list`` as entries named "DM" with an empty
-        description, so that listing is scanned as a fallback.  Fallback
-        finds are watched as ``group`` and latch to ``dm`` via p-tag
-        detection (_is_direct_message_event) rather than trusting the name
-        alone to unlock the mention-free DM path.
+        description, so that listing is scanned as a fallback.  A two-member
+        roster confirms the fallback as a DM, including current Buzz mobile
+        traffic whose kind-9 events contain no structural ``p`` tag.  If the
+        roster lookup fails, the older p-tag latch remains as a safe fallback.
         """
         code, out, _err = await self._run_cli(["dms", "list"])
         if code == 0:
@@ -981,10 +1167,15 @@ class BuzzAdapter(BasePlatformAdapter):
             self._channel_names.setdefault(ch_id, str(ch.get("name") or ch_id))
             if ch_id in self._channel_state or not self._may_reclassify_as_dm(ch_id):
                 continue
+            chat_type = "dm" if await self._is_two_party_dm(ch_id) else "group"
             if seed:
-                await self._seed_channel(ch_id, chat_type="group")
+                await self._seed_channel(ch_id, chat_type=chat_type)
             else:
-                self._channel_state[ch_id] = {"chat_type": "group", "last_ts": 0, "seen": OrderedDict()}
+                self._channel_state[ch_id] = {
+                    "chat_type": chat_type,
+                    "last_ts": 0,
+                    "seen": OrderedDict(),
+                }
 
     async def _poll_channel(self, channel_id: str) -> None:
         state = self._channel_state.get(channel_id)
@@ -1006,7 +1197,7 @@ class BuzzAdapter(BasePlatformAdapter):
         self._trim_seen(state)
 
     async def _handle_event(self, channel_id: str, state: dict, event: dict) -> None:
-        """De-dupe, filter, and dispatch a single ``messages get`` event."""
+        """De-dupe, filter, route, and dispatch one ``messages get`` event."""
         event_id = str(event.get("id") or "")
         created_at = int(event.get("created_at") or 0)
         if not event_id or event_id in state["seen"]:
@@ -1030,17 +1221,42 @@ class BuzzAdapter(BasePlatformAdapter):
         self._maybe_latch_dm(channel_id, state, event)
 
         is_dm = state["chat_type"] == "dm"
-        # In shared channels, respond only when addressed — unless
-        # require_mention is disabled, in which case respond to every message.
-        # DMs always dispatch.
-        if not is_dm and self.require_mention and not self._is_mentioned(content):
-            return
-
-        # Adapter-level allow-list (the gateway applies BUZZ_ALLOWED_USERS /
-        # BUZZ_ALLOW_ALL_USERS centrally as well; empty list = no filter here).
+        # Authenticate before writing routing/thread state. The gateway applies
+        # BUZZ_ALLOWED_USERS / BUZZ_ALLOW_ALL_USERS centrally as well; an empty
+        # adapter list means no additional filter here.
         if self._allowed_pubkeys and pubkey not in self._allowed_pubkeys:
             logger.debug("Buzz: ignoring message from unauthorized pubkey %s…", pubkey[:8])
             return
+
+        parent_id, tagged_root_id = _event_thread_refs(event)
+        thread_id: Optional[str] = None
+        if not is_dm and self._room_router is not None and self._room_router.has_policy(channel_id):
+            decision = self._room_router.route(
+                channel_id=channel_id,
+                event_id=event_id,
+                content=content,
+                parent_id=parent_id,
+                tagged_root_id=tagged_root_id,
+            )
+            thread_id = decision.thread_id
+            logger.info(
+                "Buzz: route channel=%s event=%s identity=%s decision=%s owners=%s root=%s",
+                channel_id,
+                event_id[:12],
+                self.routing_identity,
+                decision.reason,
+                ",".join(decision.owners),
+                decision.root_id[:12],
+            )
+            if not decision.should_dispatch:
+                return
+        else:
+            # Legacy behavior for rooms without a deterministic policy.
+            mention_required = (
+                self.require_mention and channel_id not in self.free_response_channels
+            )
+            if not is_dm and mention_required and not self._is_mentioned(content):
+                return
 
         # Strip a leading @mention so slash commands (@Chip /whoami ->
         # /whoami) and clean prompts are recognized. DM messages often still
@@ -1056,6 +1272,8 @@ class BuzzAdapter(BasePlatformAdapter):
             user_name=await self._resolve_user_name(pubkey),
             message_id=event_id,
             created_at=created_at,
+            thread_id=thread_id,
+            reply_to_message_id=parent_id,
         )
 
     # ── DM classification (issue #68871) ──────────────────────────────────
@@ -1219,6 +1437,8 @@ class BuzzAdapter(BasePlatformAdapter):
         user_name: str,
         message_id: str,
         created_at: int,
+        thread_id: Optional[str] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> None:
         """Build a MessageEvent and hand it to the base class handler."""
         if not self._message_handler:
@@ -1230,6 +1450,8 @@ class BuzzAdapter(BasePlatformAdapter):
             chat_type=chat_type,
             user_id=user_id,
             user_name=user_name,
+            thread_id=thread_id,
+            message_id=message_id,
         )
 
         event = MessageEvent(
@@ -1237,6 +1459,7 @@ class BuzzAdapter(BasePlatformAdapter):
             message_type=MessageType.TEXT,
             source=source,
             message_id=message_id,
+            reply_to_message_id=reply_to_message_id,
             timestamp=datetime.fromtimestamp(created_at) if created_at else datetime.now(),
         )
 
@@ -1374,6 +1597,7 @@ async def _standalone_send(
     extra = getattr(pconfig, "extra", {}) or {}
     relay = (os.getenv("BUZZ_RELAY_URL") or extra.get("relay_url", "")).strip()
     private_key = _resolve_private_key(extra)
+    auth_tag = _resolve_auth_tag(extra)
     cli_path = _resolve_cli_path(
         os.getenv("BUZZ_CLI_PATH", "").strip() or str(extra.get("cli_path", "") or "")
     )
@@ -1392,7 +1616,12 @@ async def _standalone_send(
         args += ["--file", str(path)]
     try:
         code, out, err = await _exec_buzz(
-            cli_path, args, relay_url=relay, private_key=private_key, input_text=message
+            cli_path,
+            args,
+            relay_url=relay,
+            private_key=private_key,
+            auth_tag=auth_tag,
+            input_text=message,
         )
     except asyncio.CancelledError:
         raise

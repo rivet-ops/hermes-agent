@@ -210,6 +210,34 @@ class FakeAgent:
         }
 
 
+class SleepingAgent:
+    """Keep a foreground turn alive without emitting progress callbacks."""
+
+    def __init__(self, **kwargs):
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(0.4)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
+class FailedHeartbeatAdapter(ProgressCaptureAdapter):
+    async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
+        self.sent.append(
+            {
+                "chat_id": chat_id,
+                "content": content,
+                "reply_to": reply_to,
+                "metadata": metadata,
+            }
+        )
+        return SendResult(success=False, error="relay unavailable")
+
+
 class ThinkingAgent:
     """Agent that emits _thinking scratch text (no tool calls).
 
@@ -1520,3 +1548,143 @@ class TestSlackReplyInThreadProgressRouting:
             event_message_id="1700000000.000100",
             reply_in_thread=False,
         ) is None
+
+
+async def _run_sleeping_gateway_turn(monkeypatch, tmp_path, adapter, *, session_suffix):
+    import yaml
+
+    platform_name = getattr(adapter.platform, "value", str(adapter.platform))
+    (tmp_path / "config.yaml").write_text(
+        yaml.dump(
+            {
+                "display": {
+                    "platforms": {
+                        platform_name: {
+                            "tool_progress": "off",
+                            "interim_assistant_messages": False,
+                            "long_running_notifications": True,
+                            "busy_ack_detail": False,
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_dotenv = types.ModuleType("dotenv")
+    setattr(fake_dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+    fake_run_agent = types.ModuleType("run_agent")
+    setattr(fake_run_agent, "AIAgent", SleepingAgent)
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    runner = _make_runner(adapter)
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run,
+        "_resolve_runtime_agent_kwargs",
+        lambda: {"api_key": "***"},
+    )
+    source = SessionSource(
+        platform=adapter.platform,
+        chat_id="room-1",
+        chat_type="group",
+        thread_id="thread-1",
+    )
+    return await runner._run_agent(
+        message="slow check",
+        context_prompt="",
+        history=[],
+        source=source,
+        session_id=f"sess-{session_suffix}",
+        session_key=f"agent:main:{platform_name}:group:room-1:thread-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_buzz_slow_turn_gets_fast_text_receipt_then_stops(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "10")
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_BUZZ_FIRST_NOTIFY_DELAY_SECONDS", 0.08)
+    adapter = ProgressCaptureAdapter(platform=Platform("buzz"))
+
+    result = await _run_sleeping_gateway_turn(
+        monkeypatch,
+        tmp_path,
+        adapter,
+        session_suffix="buzz-fast-receipt",
+    )
+
+    assert result["final_response"] == "done"
+    receipts = [item for item in adapter.sent if item["content"].startswith("⏳ Working")]
+    assert len(receipts) == 1
+    assert "<1 min" in receipts[0]["content"]
+    count_after_return = len(adapter.sent)
+    await asyncio.sleep(0.05)
+    assert len(adapter.sent) == count_after_return
+
+
+@pytest.mark.asyncio
+async def test_buzz_slow_turn_gets_one_bounded_progress_update(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "10")
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_BUZZ_FIRST_NOTIFY_DELAY_SECONDS", 0.08)
+    monkeypatch.setattr(gateway_run, "_BUZZ_PROGRESS_NOTIFY_ELAPSED_SECONDS", 0.2)
+    monkeypatch.setattr(gateway_run, "_BUZZ_MIN_PROGRESS_DELAY_SECONDS", 0.01)
+    adapter = ProgressCaptureAdapter(platform=Platform("buzz"))
+
+    result = await _run_sleeping_gateway_turn(
+        monkeypatch,
+        tmp_path,
+        adapter,
+        session_suffix="buzz-bounded-progress",
+    )
+
+    assert result["final_response"] == "done"
+    updates = [
+        item
+        for item in adapter.sent + adapter.edits
+        if item["content"].startswith("⏳ Working")
+    ]
+    assert len(updates) == 2
+
+
+@pytest.mark.asyncio
+async def test_non_buzz_slow_turn_keeps_configured_first_cadence(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "10")
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_BUZZ_FIRST_NOTIFY_DELAY_SECONDS", 0.08)
+    adapter = ProgressCaptureAdapter(platform=Platform.SLACK)
+
+    result = await _run_sleeping_gateway_turn(
+        monkeypatch,
+        tmp_path,
+        adapter,
+        session_suffix="slack-normal-cadence",
+    )
+
+    assert result["final_response"] == "done"
+    assert not [item for item in adapter.sent if item["content"].startswith("⏳ Working")]
+
+
+@pytest.mark.asyncio
+async def test_buzz_failed_text_receipt_is_logged(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "10")
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_BUZZ_FIRST_NOTIFY_DELAY_SECONDS", 0.08)
+    adapter = FailedHeartbeatAdapter(platform=Platform("buzz"))
+
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        result = await _run_sleeping_gateway_turn(
+            monkeypatch,
+            tmp_path,
+            adapter,
+            session_suffix="buzz-failed-receipt",
+        )
+
+    assert result["final_response"] == "done"
+    assert "Long-running notification delivery failed" in caplog.text
+    assert "relay unavailable" in caplog.text

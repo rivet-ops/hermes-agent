@@ -85,7 +85,30 @@ def test_build_auth_event_shape_and_owner_tag():
     assert event["pubkey"] == nostr_auth.public_key_hex(TEST_PRIVATE_KEY)
 
 
-# ── Adapter WS wiring ─────────────────────────────────────────────────────
+def test_build_presence_event_shape():
+    event = nostr_auth.build_presence_event(
+        private_key=TEST_PRIVATE_KEY,
+        status="ONLINE",
+        created_at=1_700_000_001,
+        auxiliary_randomness=bytes(32),
+    )
+    assert event["kind"] == 20001
+    assert event["tags"] == []
+    assert event["content"] == "online"
+    assert event["created_at"] == 1_700_000_001
+    assert event["pubkey"] == nostr_auth.public_key_hex(TEST_PRIVATE_KEY)
+    assert len(bytes.fromhex(event["sig"])) == 64
+
+
+def test_build_presence_event_rejects_unknown_status():
+    with pytest.raises(ValueError, match="presence status"):
+        nostr_auth.build_presence_event(
+            private_key=TEST_PRIVATE_KEY,
+            status="busy",
+        )
+
+
+# ── Adapter WS wiring ──────────────────────────────────────────────────────
 
 
 class _FakeWebSocket:
@@ -117,5 +140,38 @@ async def test_websocket_auth_raises_on_rejection():
 
     with pytest.raises(ConnectionError):
         await adapter._authenticate_websocket(RejectingWs())
+
+
+@pytest.mark.asyncio
+async def test_publish_presence_sends_signed_ephemeral_event():
+    adapter = _make_adapter()
+    websocket = _FakeWebSocket()
+
+    await adapter._publish_presence(websocket, "online")
+
+    frame = websocket.sent[-1]
+    assert frame[0] == "EVENT"
+    assert frame[1]["kind"] == 20001
+    assert frame[1]["content"] == "online"
+    assert frame[1]["pubkey"] == nostr_auth.public_key_hex(TEST_PRIVATE_KEY)
+
+
+@pytest.mark.asyncio
+async def test_presence_heartbeat_publishes_immediately():
+    adapter = _make_adapter()
+    websocket = _FakeWebSocket()
+    task = asyncio.create_task(adapter._presence_heartbeat(websocket))
+    try:
+        for _ in range(20):
+            if websocket.sent:
+                break
+            await asyncio.sleep(0)
+        assert websocket.sent
+        assert websocket.sent[0][0] == "EVENT"
+        assert websocket.sent[0][1]["content"] == "online"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 

@@ -2415,6 +2415,13 @@ from gateway.whatsapp_identity import (
 
 logger = logging.getLogger(__name__)
 
+# Buzz has no typing-indicator transport. Give slow turns a clear textual
+# receipt quickly, then return to the ordinary configured heartbeat cadence.
+# Kept module-scoped so the behavior is deterministic and tests can shorten it.
+_BUZZ_FIRST_NOTIFY_DELAY_SECONDS = 5.0
+_BUZZ_PROGRESS_NOTIFY_ELAPSED_SECONDS = 60.0
+_BUZZ_MIN_PROGRESS_DELAY_SECONDS = 1.0
+
 
 _OWN_POLICY_OPEN_ENV = {
     Platform.WECOM: ("WECOM_DM_POLICY", "WECOM_GROUP_POLICY", "WECOM_ALLOW_ALL_USERS"),
@@ -24988,8 +24995,31 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # interval. Falls back to send-new when edit fails or isn't
             # supported by the adapter.
             _heartbeat_msg_id: Optional[str] = None
+            _platform_name = getattr(source.platform, "value", str(source.platform))
+            _is_buzz = _platform_name == "buzz"
+            _next_notify_delay = _NOTIFY_INTERVAL
+            if _is_buzz:
+                _next_notify_delay = min(
+                    _NOTIFY_INTERVAL,
+                    _BUZZ_FIRST_NOTIFY_DELAY_SECONDS,
+                )
+            _buzz_receipt_sent = False
             while True:
-                await asyncio.sleep(_NOTIFY_INTERVAL)
+                await asyncio.sleep(_next_notify_delay)
+                if _is_buzz and not _buzz_receipt_sent:
+                    _buzz_receipt_sent = True
+                    # One material progress update at roughly 60 seconds,
+                    # then resume the ordinary configured heartbeat cadence.
+                    _next_notify_delay = min(
+                        _NOTIFY_INTERVAL,
+                        max(
+                            _BUZZ_MIN_PROGRESS_DELAY_SECONDS,
+                            _BUZZ_PROGRESS_NOTIFY_ELAPSED_SECONDS
+                            - _BUZZ_FIRST_NOTIFY_DELAY_SECONDS,
+                        ),
+                    )
+                else:
+                    _next_notify_delay = _NOTIFY_INTERVAL
                 # Stop heartbeating once this run no longer owns the session
                 # slot or the executor has finished — otherwise a stale
                 # "running: delegate_task" bubble can outlive the run that
@@ -25005,6 +25035,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 ):
                     break
                 _elapsed_mins = int((time.time() - _notify_start) // 60)
+                _elapsed_label = "<1 min" if _elapsed_mins < 1 else f"{_elapsed_mins} min"
                 # Include agent activity context if available. Default
                 # heartbeat is terse: elapsed + current tool. Verbose
                 # iteration counter is gated on busy_ack_detail so users
@@ -25037,7 +25068,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _heartbeat_text = (
                     _generic_status_phrase("status")
                     if _long_running_mode == "generic"
-                    else f"⏳ Working — {_elapsed_mins} min{_status_detail}"
+                    else f"⏳ Working — {_elapsed_label}{_status_detail}"
                 )
                 try:
                     _notify_res = None
@@ -25063,6 +25094,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             _heartbeat_msg_id = str(_notify_res.message_id)
                             if _cleanup_progress:
                                 _cleanup_msg_ids.append(_heartbeat_msg_id)
+                        if not getattr(_notify_res, "success", False):
+                            logger.warning(
+                                "Long-running notification delivery failed "
+                                "platform=%s chat_id=%s error=%s",
+                                getattr(source.platform, "value", source.platform),
+                                source.chat_id,
+                                getattr(_notify_res, "error", None),
+                            )
                 except Exception as _ne:
                     logger.debug("Long-running notification error: %s", _ne)
 

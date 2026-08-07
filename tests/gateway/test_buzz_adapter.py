@@ -19,17 +19,20 @@ npub_to_hex = _buzz_mod.npub_to_hex
 _normalize_user_ref = _buzz_mod._normalize_user_ref
 _cli_error_message = _buzz_mod._cli_error_message
 _resolve_private_key = _buzz_mod._resolve_private_key
+_resolve_auth_tag = _buzz_mod._resolve_auth_tag
 check_requirements = _buzz_mod.check_requirements
 validate_config = _buzz_mod.validate_config
 register = _buzz_mod.register
 _env_enablement = _buzz_mod._env_enablement
 _standalone_send = _buzz_mod._standalone_send
+_event_thread_refs = _buzz_mod._event_thread_refs
 
 # Real key pair (Chip's public identity — public information, not a secret)
 SELF_PUBKEY = "9fd5c7ba6d3ef224da78f541e0fcb9c50f72cc63edb19aae76ac6a0474dfa860"
 SELF_NPUB = "npub1nl2u0wnd8mezfknc74q7pl9ec58h9nrrakce4tnk434qgaxl4psqe5twr6"
 OTHER_PUBKEY = "a" * 64
 CHANNEL = "ccc2bc1a-7a82-5a8f-8c4e-57a070cbe7cd"
+COUNCIL_CHANNEL = "272cfd7c-1c0c-45f0-85ee-9852abebf45c"
 # Real DM conversation as materialized by a hosted relay: `dms list` returns
 # [] for it (#68871) while `channels list` shows it as name "DM", empty
 # description, indistinguishable from a channel except via message p-tags.
@@ -38,6 +41,7 @@ DM_CHANNEL = "6468cc16-a114-4f23-8b8c-02c1655cbf6b"
 _ENV_VARS = (
     "BUZZ_RELAY_URL",
     "BUZZ_PRIVATE_KEY",
+    "BUZZ_AUTH_TAG",
     "BUZZ_CHANNELS",
     "BUZZ_HOME_CHANNEL",
     "BUZZ_ALLOWED_USERS",
@@ -128,6 +132,7 @@ class TestBuzzAdapterInit:
                 "channels": ["ccc"],
                 "poll_interval": 2,
                 "home_channel": "ccc",
+                "free_response_channels": ["broadcast-one", "broadcast-two"],
             },
         )
         adapter = BuzzAdapter(cfg)
@@ -135,6 +140,11 @@ class TestBuzzAdapterInit:
         assert adapter.channels == ["ccc"]
         assert adapter.poll_interval == 2.0
         assert adapter.home_channel == "ccc"
+        assert adapter.free_response_channels == {"broadcast-one", "broadcast-two"}
+
+    def test_free_response_channels_accept_csv(self):
+        adapter = _make_adapter({"free_response_channels": "alpha, beta"})
+        assert adapter.free_response_channels == {"alpha", "beta"}
 
     def test_env_overrides_config(self, monkeypatch):
         monkeypatch.setenv("BUZZ_RELAY_URL", "https://env.relay")
@@ -243,12 +253,170 @@ class TestMentionGating:
         await self._poll_with(adapter, _event("e1", content="hey @Chip can you help?", created_at=10))
         assert len(adapter._dispatched) == 1
 
+    @pytest.mark.asyncio
+    async def test_unaddressed_message_dispatches_in_free_response_channel(self):
+        adapter = _make_adapter({"free_response_channels": [COUNCIL_CHANNEL]})
+        adapter._dispatched = []
+
+        async def capture(**kwargs):
+            adapter._dispatched.append(kwargs)
+
+        adapter._dispatch_message = capture
+        adapter._message_handler = AsyncMock()
+        adapter._channel_state[COUNCIL_CHANNEL] = {
+            "chat_type": "group",
+            "last_ts": 0,
+            "seen": {},
+        }
+        event = _event("council-e1", content="Council, sound off", created_at=10)
+        event["tags"] = [["h", COUNCIL_CHANNEL]]
+        await adapter._handle_event(
+            COUNCIL_CHANNEL,
+            adapter._channel_state[COUNCIL_CHANNEL],
+            event,
+        )
+        assert [d["message_id"] for d in adapter._dispatched] == ["council-e1"]
+
+    @pytest.mark.asyncio
+    async def test_general_remains_mention_gated_with_free_response_channel(self):
+        adapter = _make_adapter({"free_response_channels": [COUNCIL_CHANNEL]})
+        adapter._dispatched = []
+
+        async def capture(**kwargs):
+            adapter._dispatched.append(kwargs)
+
+        adapter._dispatch_message = capture
+        adapter._message_handler = AsyncMock()
+        adapter._channel_state[CHANNEL] = {"chat_type": "group", "last_ts": 0, "seen": {}}
+        await adapter._handle_event(
+            CHANNEL,
+            adapter._channel_state[CHANNEL],
+            _event("general-e1", content="just chatting", created_at=10),
+        )
+        assert adapter._dispatched == []
+
 
     @pytest.mark.asyncio
     async def test_allowlist_blocks_unauthorized(self, adapter):
         adapter._allowed_pubkeys = {"b" * 64}
         await self._poll_with(adapter, _event("e1", content="@Chip hello", created_at=10))
         assert adapter._dispatched == []
+
+
+# ── Deterministic room routing / thread ownership ─────────────────────────
+
+
+def _room_policy():
+    return {
+        COUNCIL_CHANNEL: {
+            "lead": "rivet",
+            "members": {
+                "rivet": ["Rivet"],
+                "sherlock": ["Sherlock"],
+                "watson": ["Watson"],
+                "mycroft": ["Mycroft"],
+            },
+            "team_aliases": ["Council", "Council of Elrond"],
+        }
+    }
+
+
+def _routed_adapter(tmp_path, identity, display_name):
+    adapter = _make_adapter(
+        {
+            "routing_identity": identity,
+            "room_policies": _room_policy(),
+            "routing_state_file": str(tmp_path / "routing.sqlite3"),
+            "free_response_channels": [COUNCIL_CHANNEL],
+        }
+    )
+    adapter._display_name = display_name
+    adapter._allowed_pubkeys = {OTHER_PUBKEY}
+    adapter._channel_state[COUNCIL_CHANNEL] = {
+        "chat_type": "group",
+        "last_ts": 0,
+        "seen": {},
+    }
+    adapter._dispatched = []
+
+    async def capture(**kwargs):
+        adapter._dispatched.append(kwargs)
+
+    adapter._dispatch_message = capture
+    adapter._message_handler = AsyncMock()
+    adapter._user_names[OTHER_PUBKEY] = "Livingston"
+    return adapter
+
+
+class TestDeterministicRoomRouting:
+
+    def test_marked_and_unmarked_thread_refs(self):
+        assert _event_thread_refs({"tags": [["e", "root", "", "root"], ["e", "parent", "", "reply"]]}) == (
+            "parent",
+            "root",
+        )
+        assert _event_thread_refs({"tags": [["e", "only"]]}) == ("only", "only")
+        assert _event_thread_refs({"tags": [["h", COUNCIL_CHANNEL]]}) == (None, None)
+
+    def test_routing_config_initialises_shared_store(self, tmp_path):
+        adapter = _routed_adapter(tmp_path, "rivet", "Rivet")
+        assert adapter.routing_identity == "rivet"
+        assert adapter._room_router is not None
+        assert adapter._room_router.has_policy(COUNCIL_CHANNEL)
+        assert (tmp_path / "routing.sqlite3").exists()
+
+    @pytest.mark.asyncio
+    async def test_direct_specialist_suppresses_free_response_lead(self, tmp_path):
+        rivet = _routed_adapter(tmp_path, "rivet", "Rivet")
+        sherlock = _routed_adapter(tmp_path, "sherlock", "Sherlock")
+        event = _event("direct-root", content="@Sherlock investigate", created_at=10)
+        event["tags"] = [["h", COUNCIL_CHANNEL]]
+        await rivet._handle_event(COUNCIL_CHANNEL, rivet._channel_state[COUNCIL_CHANNEL], event)
+        await sherlock._handle_event(COUNCIL_CHANNEL, sherlock._channel_state[COUNCIL_CHANNEL], event)
+        assert rivet._dispatched == []
+        assert [item["message_id"] for item in sherlock._dispatched] == ["direct-root"]
+        assert sherlock._dispatched[0]["thread_id"] == "direct-root"
+
+    @pytest.mark.asyncio
+    async def test_unmentioned_reply_inherits_specialist_owner(self, tmp_path):
+        rivet = _routed_adapter(tmp_path, "rivet", "Rivet")
+        sherlock = _routed_adapter(tmp_path, "sherlock", "Sherlock")
+        root = _event("root", content="@Sherlock investigate", created_at=10)
+        root["tags"] = [["h", COUNCIL_CHANNEL]]
+        await rivet._handle_event(COUNCIL_CHANNEL, rivet._channel_state[COUNCIL_CHANNEL], root)
+        await sherlock._handle_event(COUNCIL_CHANNEL, sherlock._channel_state[COUNCIL_CHANNEL], root)
+
+        reply = _event("reply", content="What did you find?", created_at=11)
+        reply["tags"] = [
+            ["h", COUNCIL_CHANNEL],
+            ["e", "root", "", "root"],
+            ["e", "root", "", "reply"],
+        ]
+        await rivet._handle_event(COUNCIL_CHANNEL, rivet._channel_state[COUNCIL_CHANNEL], reply)
+        await sherlock._handle_event(COUNCIL_CHANNEL, sherlock._channel_state[COUNCIL_CHANNEL], reply)
+        assert rivet._dispatched == []
+        assert [item["message_id"] for item in sherlock._dispatched] == ["root", "reply"]
+        assert sherlock._dispatched[-1]["thread_id"] == "root"
+        assert sherlock._dispatched[-1]["reply_to_message_id"] == "root"
+
+    @pytest.mark.asyncio
+    async def test_unauthorized_event_does_not_write_routing_state(self, tmp_path):
+        adapter = _routed_adapter(tmp_path, "rivet", "Rivet")
+        adapter._allowed_pubkeys = {"b" * 64}
+        event = _event("unauthorized-route", content="ordinary room request", created_at=10)
+        event["tags"] = [["h", COUNCIL_CHANNEL]]
+        await adapter._handle_event(
+            COUNCIL_CHANNEL,
+            adapter._channel_state[COUNCIL_CHANNEL],
+            event,
+        )
+        assert adapter._dispatched == []
+        with adapter._room_router.store._connect() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM routing_decisions WHERE event_id = ?",
+                ("unauthorized-route",),
+            ).fetchone()[0]
+        assert count == 0
 
 
 # ── DM classification via p-tags (issue #68871) ──────────────────────────
@@ -361,10 +529,15 @@ class TestDmClassification:
 
     @pytest.mark.asyncio
     async def test_dm_shaped_channel_discovered_when_dms_list_empty(self):
-        """Fallback discovery: with `dms list` broken (returns []), a
-        DM-shaped `channels list` entry gets watched; real channels not
-        already watched are left alone."""
+        """A two-party fallback channel is a DM even when mobile events have no p-tag."""
         a = _make_adapter()
+        a._dispatched = []
+
+        async def capture(**kwargs):
+            a._dispatched.append(kwargs)
+
+        a._dispatch_message = capture
+        a._message_handler = AsyncMock()
         cli = _ScriptedCli()
         cli.script("dms", "list", [])
         cli.script("channels", "list", [
@@ -372,13 +545,42 @@ class TestDmClassification:
             {"channel_id": CHANNEL, "name": "general",
              "description": "General conversation and community updates.", "created_at": 2},
         ])
+        cli.script("channels", "members", [
+            {"pubkey": SELF_PUBKEY, "role": "member"},
+            {"pubkey": OTHER_PUBKEY, "role": "member"},
+        ])
         a._run_cli = cli
         await a._discover_dms(seed=False)
-        # Watched as group; the p-tag latch flips it on the first real DM.
-        assert a._channel_state[DM_CHANNEL]["chat_type"] == "group"
-        assert a._may_reclassify_as_dm(DM_CHANNEL) is True
+        assert a._channel_state[DM_CHANNEL]["chat_type"] == "dm"
         assert CHANNEL not in a._channel_state
-        assert a._may_reclassify_as_dm(CHANNEL) is False
+
+        # Buzz mobile currently emits only an h-tag for this DM message.
+        cli.script(
+            "messages",
+            "get",
+            [_tagged_event("mobile-e1", DM_CHANNEL, content="test from mobile")],
+        )
+        await a._poll_channel(DM_CHANNEL)
+        assert [d["message_id"] for d in a._dispatched] == ["mobile-e1"]
+        assert a._dispatched[0]["chat_type"] == "dm"
+
+    @pytest.mark.asyncio
+    async def test_dm_named_multi_member_channel_stays_mention_gated(self):
+        """A community channel named DM is not promoted when its roster exceeds two."""
+        a = _make_adapter()
+        cli = _ScriptedCli()
+        cli.script("dms", "list", [])
+        cli.script("channels", "list", [
+            {"channel_id": DM_CHANNEL, "name": "DM", "description": "", "created_at": 1},
+        ])
+        cli.script("channels", "members", [
+            {"pubkey": SELF_PUBKEY, "role": "member"},
+            {"pubkey": OTHER_PUBKEY, "role": "member"},
+            {"pubkey": "b" * 64, "role": "member"},
+        ])
+        a._run_cli = cli
+        await a._discover_dms(seed=False)
+        assert a._channel_state[DM_CHANNEL]["chat_type"] == "group"
 
 
 # ── Sending ───────────────────────────────────────────────────────────────
@@ -481,6 +683,19 @@ class TestCredentialResolution:
         monkeypatch.setenv("BUZZ_CREDENTIALS_FILE", str(creds))
         assert _resolve_private_key() == "nsec1fromfile"
 
+    def test_auth_tag_env_wins(self, monkeypatch, tmp_path):
+        creds = tmp_path / "agent_credentials.json"
+        creds.write_text(json.dumps({"auth_tag": "file-tag"}), encoding="utf-8")
+        monkeypatch.setenv("BUZZ_CREDENTIALS_FILE", str(creds))
+        monkeypatch.setenv("BUZZ_AUTH_TAG", "env-tag")
+        assert _resolve_auth_tag() == "env-tag"
+
+    def test_auth_tag_credentials_file_fallback(self, monkeypatch, tmp_path):
+        creds = tmp_path / "agent_credentials.json"
+        creds.write_text(json.dumps({"auth_tag": "file-tag"}), encoding="utf-8")
+        monkeypatch.setenv("BUZZ_CREDENTIALS_FILE", str(creds))
+        assert _resolve_auth_tag() == "file-tag"
+
 
 # ── Env enablement / registration / standalone send ──────────────────────
 
@@ -524,8 +739,14 @@ class TestStandaloneSend:
 
         captured = {}
 
-        async def fake_exec(cli_path, args, *, relay_url, private_key, input_text=None, timeout=30.0):
-            captured.update(cli_path=cli_path, args=args, relay_url=relay_url, input_text=input_text)
+        async def fake_exec(cli_path, args, *, relay_url, private_key, auth_tag="", input_text=None, timeout=30.0):
+            captured.update(
+                cli_path=cli_path,
+                args=args,
+                relay_url=relay_url,
+                auth_tag=auth_tag,
+                input_text=input_text,
+            )
             return 0, json.dumps({"accepted": True, "event_id": "evt-cron", "message": ""}), ""
 
         monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
